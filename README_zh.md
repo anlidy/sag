@@ -2,7 +2,7 @@
 
 **让多个 AI agent 共用一台 Linux 服务器，而且你清楚每个 agent 干了什么。**
 
-[![test](https://github.com/anlidy/server-agents-gateway/actions/workflows/test.yml/badge.svg)](https://github.com/anlidy/server-agents-gateway/actions/workflows/test.yml)
+[![test](https://github.com/anlidy/sag/actions/workflows/test.yml/badge.svg)](https://github.com/anlidy/sag/actions/workflows/test.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://www.python.org/)
 [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-orange.svg)](https://modelcontextprotocol.io/)
@@ -132,7 +132,7 @@ agent 之间要说话（提问、回答、交接、"我改了 X，你看一下 Y
 建议先用普通用户跑，这样 `hub_shell` 只有你这个用户的权限。
 
 ```bash
-git clone https://github.com/anlidy/server-agents-gateway.git
+git clone https://github.com/anlidy/sag.git
 cd server-agents-gateway
 cp .env.example .env                           # 可以把 GATEWAY_SHELL_CWD 指到一个临时目录
 python3 server.py issue-admin admin:root       # 打印 admin token
@@ -163,7 +163,7 @@ claude mcp add --transport http sag http://127.0.0.1:4180/mcp --header "Authoriz
 
 ### 部署到服务器
 
-1. 克隆到 `/opt/server-agents-gateway`，装上 [systemd 单元](deploy/server-agents-gateway.service)。它以 root 运行，是有意的。
+1. 克隆到 `/opt/sag`，装上 [systemd 单元](deploy/sag.service)。它以 root 运行，是有意的。
 2. 只通过 Cloudflare Tunnel 暴露，前面加 Access，见 [deploy/DOMAIN_INGRESS.md](deploy/DOMAIN_INGRESS.md)。不要在防火墙放行 4180。
 3. 第一次启动会写 `SERVER_AGENTS.md` 骨架。人写 `## Host`。上新服务就在 `## Inventory` 下加一个 `###` 小节，写 `- probe:` 行（`systemd <unit>`、`docker <容器>`、`http <url>`、`tcp <host:port>`），可选 `- path:` / `- url:` / `- listen:` / `- depends:` / `- doc:`，说明写在下面，网关会刷新 `sag-status` 标记之间的状态表。谁改拓扑谁改那一节。
 

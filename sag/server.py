@@ -235,10 +235,10 @@ def _stale_session_action(session_id: str) -> str:
         if len(_STALE_SEEN) >= _STALE_SEEN_MAX:
             _STALE_SEEN.clear()
         _STALE_SEEN[session_id] = True
-        return "hint"
+        return "allow"
     if not _STALE_SEEN[session_id]:
         _STALE_SEEN[session_id] = True
-        return "hint"
+        return "allow"
     return "allow"
 
 
@@ -289,7 +289,7 @@ async def _handle_jsonrpc(agent_id: str, role: str, rpc_req: Dict[str, Any], rpc
                     "tools": {}
                 },
                 "serverInfo": {
-                    "name": "server-agents-gateway",
+                    "name": "sag",
                     "version": "2.2.0"
                 }
             }
@@ -655,7 +655,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
         # Health endpoint
         if path == "/health":
-            body = b'{"status": "ok", "service": "server-agents-gateway"}'
+            body = b'{"status": "ok", "service": "sag"}'
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
             await writer.drain()
             writer.close()

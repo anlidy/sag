@@ -2,7 +2,7 @@
 
 **Let several AI agents share one Linux server, and know exactly which one did what.**
 
-[![test](https://github.com/anlidy/server-agents-gateway/actions/workflows/test.yml/badge.svg)](https://github.com/anlidy/server-agents-gateway/actions/workflows/test.yml)
+[![test](https://github.com/anlidy/sag/actions/workflows/test.yml/badge.svg)](https://github.com/anlidy/sag/actions/workflows/test.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://www.python.org/)
 [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP%20Streamable%20HTTP-orange.svg)](https://modelcontextprotocol.io/)
@@ -118,7 +118,7 @@ Agents talk with `hub_send_message` instead of leaving notes in files. Long-live
 Run it as your normal user first: `hub_shell` then has only your permissions.
 
 ```bash
-git clone https://github.com/anlidy/server-agents-gateway.git
+git clone https://github.com/anlidy/sag.git
 cd server-agents-gateway
 cp .env.example .env                           # optionally point GATEWAY_SHELL_CWD at a scratch dir
 python3 server.py issue-admin admin:root       # prints the admin token
@@ -149,7 +149,7 @@ The legacy SSE transport is still served at `/sse`. Run the tests with `python3 
 
 ### Deploy on a server
 
-1. Clone to `/opt/server-agents-gateway` and install [the systemd unit](deploy/server-agents-gateway.service). It runs as root, on purpose.
+1. Clone to `/opt/sag` and install [the systemd unit](deploy/sag.service). It runs as root, on purpose.
 2. Expose it only through a Cloudflare Tunnel with Access in front, as described in [deploy/DOMAIN_INGRESS.md](deploy/DOMAIN_INGRESS.md). Never open port 4180 in the firewall.
 3. On first start the gateway writes a `SERVER_AGENTS.md` skeleton. Fill in `## Host`. Add a `###` section under `## Inventory` for each service with `- probe:` lines (`systemd <unit>`, `docker <container>`, `http <url>`, `tcp <host:port>`) and optional `- path:` / `- url:` / `- listen:` / `- depends:` / `- doc:` lines; the notes go below them. The gateway keeps the status table between the `sag-status` markers up to date. Whoever changes the topology updates the inventory.
 

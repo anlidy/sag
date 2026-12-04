@@ -1,13 +1,13 @@
 [Unit]
-Description=Server Agents Gateway Service
-Documentation=https://github.com/anlidy/server-agents-gateway
+Description=SAG (Server Agents Gateway)
+Documentation=https://github.com/anlidy/sag
 After=network.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/opt/server-agents-gateway
-ExecStart=/usr/bin/python3 /opt/server-agents-gateway/server.py
+WorkingDirectory=/opt/sag
+ExecStart=/usr/bin/python3 /opt/sag/server.py
 Restart=always
 RestartSec=5
 KillMode=mixed
