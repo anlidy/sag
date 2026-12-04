@@ -72,9 +72,10 @@ class Config:
     shell_cwd: str = _default_shell_cwd()
     shell_timeout_seconds: int = int(os.getenv("GATEWAY_SHELL_TIMEOUT_SECONDS", "120"))
     shell_timeout_max: int = int(os.getenv("GATEWAY_SHELL_TIMEOUT_MAX", "3600"))
-    audit_body_max_bytes: int = int(os.getenv("GATEWAY_AUDIT_BODY_MAX_BYTES", str(2 * 1024 * 1024)))
+    audit_body_max_bytes: int = int(os.getenv("GATEWAY_AUDIT_BODY_MAX_BYTES", str(50 * 1024)))
     # hub_read_file returns at most this many bytes per call (the caller continues with next_offset)
-    read_max_bytes: int = int(os.getenv("GATEWAY_READ_MAX_BYTES", str(2 * 1024 * 1024)))
+    read_max_bytes: int = int(os.getenv("GATEWAY_READ_MAX_BYTES", str(50 * 1024)))
+    read_max_lines: int = int(os.getenv("GATEWAY_READ_MAX_LINES", "2000"))
     # largest request body the HTTP layer will read (hub_write_file content travels in it)
     max_request_bytes: int = int(os.getenv("GATEWAY_MAX_REQUEST_BYTES", str(16 * 1024 * 1024)))
     # threads that run tool calls; every running hub_shell holds one, so this is also the number of

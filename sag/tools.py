@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import fnmatch
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+_LIST_DIR_DEFAULT = 200
 _LIST_DIR_MAX = 2000
 
 from .auth import issue_agent_token, revoke_agent_token
@@ -242,12 +244,19 @@ def tool_read_file(
         exc = ValueError(f"not a regular file: {target} (use hub_shell for pipes and devices)")
         _audit_then_raise(agent_id, "hub_read_file", "file_read", target, "", "FAILED", exc)
     start = max(int(offset) - 1, 0)
-    max_lines = None if limit is None else max(int(limit), 0)
+    default_capped = limit is None
+    max_lines = max(1, config.read_max_lines) if default_capped else max(int(limit), 0)
     cap = max(1, config.read_max_bytes)
     # One open, and peek() for the binary check: it consumes nothing.
     with open(target, "rb") as f:
         binary = b"\x00" in f.peek(8192)[:8192]
-        window = None if binary else _read_window(f, start, max_lines, cap)
+        if binary:
+            window = None
+        else:
+            data, full_lines, cut = _read_window(f, start, max_lines, cap)
+            if cut is None and default_capped and full_lines == max_lines and f.peek(1):
+                cut = "max_lines"
+            window = (data, full_lines, cut)
     if window is None:
         exc = ValueError("binary file")
         _audit_then_raise(agent_id, "hub_read_file", "file_read", target, "", "FAILED", exc)
@@ -276,6 +285,11 @@ def tool_read_file(
                 f"Line {start + 1} is longer than the {cap}-byte cap (GATEWAY_READ_MAX_BYTES); only its beginning "
                 f"is returned. Continue with offset={next_offset}; use hub_shell for byte ranges."
             )
+        elif cut == "max_lines":
+            result["note"] = (
+                f"Capped at {max_lines} lines (GATEWAY_READ_MAX_LINES). "
+                f"Continue with offset={next_offset}."
+            )
         else:
             result["note"] = (
                 f"Capped at {cap} bytes (GATEWAY_READ_MAX_BYTES), at a line boundary. "
@@ -295,7 +309,13 @@ def tool_read_file(
     return result
 
 
-def tool_list_dir(agent_id: str, path: str) -> Dict[str, Any]:
+def tool_list_dir(
+    agent_id: str,
+    path: str,
+    limit: int = _LIST_DIR_DEFAULT,
+    prefix: Optional[str] = None,
+    glob: Optional[str] = None,
+) -> Dict[str, Any]:
     target = Path(path).resolve()
     if not target.exists():
         _audit_then_raise(
@@ -304,15 +324,20 @@ def tool_list_dir(agent_id: str, path: str) -> Dict[str, Any]:
     if not target.is_dir():
         exc = NotADirectoryError(str(target))
         _audit_then_raise(agent_id, "hub_list_dir", "dir_list", target, "", "FAILED", exc)
+    effective_limit = min(max(1, int(limit)), _LIST_DIR_MAX)
     entries: List[Dict[str, Any]] = []
-    truncated = False
     try:
         names = sorted(p.name for p in target.iterdir())
     except OSError as exc:
         _audit_then_raise(agent_id, "hub_list_dir", "dir_list", target, "", "FAILED", exc)
-    if len(names) > _LIST_DIR_MAX:
-        names = names[:_LIST_DIR_MAX]
-        truncated = True
+    if prefix:
+        names = [n for n in names if n.startswith(prefix)]
+    if glob:
+        names = [n for n in names if fnmatch.fnmatch(n, glob)]
+    total = len(names)
+    truncated = total > effective_limit
+    if truncated:
+        names = names[:effective_limit]
     for name in names:
         child = target / name
         try:
@@ -335,47 +360,68 @@ def tool_list_dir(agent_id: str, path: str) -> Dict[str, Any]:
         target=str(target),
         reason="",
         status="SUCCESS",
-        params={"count": len(entries), "truncated": truncated},
+        params={"count": len(entries), "total": total, "truncated": truncated},
     )
-    return {"path": str(target), "entries": entries, "truncated": truncated}
+    return {"path": str(target), "entries": entries, "total": total, "truncated": truncated}
 
 
-def tool_mkdir(agent_id: str, path: str, reason: str) -> Dict[str, Any]:
-    target = Path(path).resolve()
-    if is_protected(target):
-        _audit_then_raise(
-            agent_id,
-            "hub_mkdir",
-            "dir_create",
-            target,
-            reason,
-            "REJECTED",
-            ProtectedPathError(f"Refusing to modify protected path: {target}"),
-        )
-    if target.exists() and not target.is_dir():
-        exc = NotADirectoryError(f"exists and is not a directory: {target}")
-        _audit_then_raise(agent_id, "hub_mkdir", "dir_create", target, reason, "FAILED", exc)
-    existed = target.is_dir()
-    target.mkdir(parents=True, exist_ok=True)
-    append_audit(
-        agent_id=agent_id,
-        tool_name="hub_mkdir",
-        action_type="dir_create",
-        target=str(target),
-        reason=reason,
-        status="SUCCESS",
-        params={"existed": existed},
-    )
-    return {"path": str(target), "existed": existed}
+def _normalize_edits(edits: Any) -> List[Dict[str, str]]:
+    if isinstance(edits, str):
+        try:
+            edits = json.loads(edits)
+        except ValueError as exc:
+            raise ValueError(f"edits must be a list of {{old_string, new_string}} objects: {exc}") from None
+    if isinstance(edits, dict):
+        edits = [edits]
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("edits must be a non-empty list of {old_string, new_string} objects")
+    out: List[Dict[str, str]] = []
+    for i, item in enumerate(edits):
+        if not isinstance(item, dict):
+            raise ValueError(f"edits[{i}] must be an object")
+        old_s = item.get("old_string")
+        new_s = item.get("new_string")
+        if not isinstance(old_s, str) or not old_s:
+            raise ValueError(f"edits[{i}].old_string must be a non-empty string")
+        if not isinstance(new_s, str):
+            raise ValueError(f"edits[{i}].new_string must be a string")
+        out.append({"old_string": old_s, "new_string": new_s})
+    return out
+
+
+def _apply_batch_edits(old: str, edits: List[Dict[str, str]]) -> str:
+    spans = []
+    for i, item in enumerate(edits):
+        old_s = item["old_string"]
+        n = old.count(old_s)
+        if n == 0:
+            raise ValueError(f"edits[{i}].old_string not found")
+        if n > 1:
+            raise ValueError(f"edits[{i}].old_string matched {n} times; make it unique")
+        start = old.index(old_s)
+        spans.append((start, start + len(old_s), item["new_string"]))
+    spans.sort(key=lambda x: x[0])
+    for idx in range(1, len(spans)):
+        if spans[idx - 1][1] > spans[idx][0]:
+            raise ValueError("edits overlap; merge nearby changes into one edit")
+    parts: List[str] = []
+    cursor = 0
+    for start, end, new_s in spans:
+        parts.append(old[cursor:start])
+        parts.append(new_s)
+        cursor = end
+    parts.append(old[cursor:])
+    return "".join(parts)
 
 
 def tool_patch_file(
     agent_id: str,
     path: str,
-    old_string: str,
-    new_string: str,
-    reason: str,
+    old_string: Optional[str] = None,
+    new_string: Optional[str] = None,
+    reason: str = "",
     replace_all: bool = False,
+    edits: Optional[Any] = None,
 ) -> Dict[str, Any]:
     target = Path(path).resolve()
     if is_protected(target):
@@ -388,9 +434,23 @@ def tool_patch_file(
             "REJECTED",
             ProtectedPathError(f"Refusing to modify protected path: {target}"),
         )
-    if not old_string:
-        exc = ValueError("old_string must not be empty")
+    has_batch = edits is not None
+    has_single = old_string is not None or new_string is not None
+    if has_batch and has_single:
+        exc = ValueError("pass either edits or old_string/new_string, not both")
         _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
+    if not has_batch:
+        if not old_string:
+            exc = ValueError("old_string must not be empty")
+            _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
+        if new_string is None:
+            exc = ValueError("new_string is required")
+            _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
+    else:
+        try:
+            normalized_edits = _normalize_edits(edits)
+        except ValueError as exc:
+            _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
     if not target.exists():
         _audit_then_raise(
             agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", FileNotFoundError(str(target))
@@ -406,16 +466,22 @@ def tool_patch_file(
         old = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
-    n = old.count(old_string)
-    if n == 0:
-        exc = ValueError("old_string not found")
-        _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
-    if n > 1 and not replace_all:
-        exc = ValueError(f"old_string matched {n} times; pass replace_all=true or make it unique")
-        _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
-    new = old.replace(old_string, new_string) if replace_all else old.replace(old_string, new_string, 1)
-    replacements = n if replace_all else 1
-    # 旧内容复制进回收站，原文件原地重写：inode、属主、权限都不变（单文件 bind mount 靠这个）
+    if has_batch:
+        try:
+            new = _apply_batch_edits(old, normalized_edits)
+        except ValueError as exc:
+            _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
+        replacements = len(normalized_edits)
+    else:
+        n = old.count(old_string)
+        if n == 0:
+            exc = ValueError("old_string not found")
+            _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
+        if n > 1 and not replace_all:
+            exc = ValueError(f"old_string matched {n} times; pass replace_all=true or make it unique")
+            _audit_then_raise(agent_id, "hub_patch_file", "file_patch", target, reason, "FAILED", exc)
+        new = old.replace(old_string, new_string) if replace_all else old.replace(old_string, new_string, 1)
+        replacements = n if replace_all else 1
     trash_id = trash_put(target, source="patch_file", agent_id=agent_id, keep=True)
     if target.resolve() == overview_path().resolve():
         write_handwritten(new)
@@ -443,7 +509,7 @@ def tool_patch_file(
         status="SUCCESS",
         trash_id=trash_id,
         diff="\n".join(diff_lines),
-        params={"replacements": replacements, "replace_all": bool(replace_all)},
+        params={"replacements": replacements, "replace_all": bool(replace_all), "batch": has_batch},
     )
     return {
         "path": str(target),
@@ -622,8 +688,20 @@ def tool_rebuild_overview(reason: str = "refresh status", agent_id: str = "syste
     return read_overview()
 
 
-def tool_get_status() -> Dict[str, Any]:
-    return collect_host_status()
+def tool_get_status(verbose: bool = False) -> Dict[str, Any]:
+    status = collect_host_status()
+    if verbose:
+        return status
+    probes = status.get("probes") or []
+    down = [p for p in probes if p.get("state") != "up"]
+    out = {k: v for k, v in status.items() if k != "probes"}
+    out["probes_summary"] = {
+        "total": len(probes),
+        "up": len(probes) - len(down),
+        "down": len(down),
+    }
+    out["probes_down"] = down
+    return out
 
 
 def _compact_audit_row(row: Dict[str, Any]) -> Dict[str, Any]:

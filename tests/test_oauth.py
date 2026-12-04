@@ -103,13 +103,15 @@ class TestOAuthAndAnnotations(unittest.TestCase):
 
     def test_tool_annotations_classification(self):
         by_name = {t["name"]: t for t in MCP_TOOLS_SPEC}
-        for ro in ("hub_read_file", "hub_list_dir", "hub_get_overview", "hub_get_status", "hub_inbox", "hub_list_tasks"):
+        for ro in ("hub_read_file", "hub_list_dir", "hub_list_trash", "hub_get_overview", "hub_get_status", "hub_query_audit_logs", "hub_get_audit_event"):
             self.assertTrue(by_name[ro]["annotations"]["readOnlyHint"], ro)
             self.assertFalse(by_name[ro]["annotations"]["destructiveHint"], ro)
         for rw in ("hub_shell", "hub_write_file", "hub_patch_file", "hub_delete_file", "hub_revoke_agent_token"):
             self.assertFalse(by_name[rw]["annotations"]["readOnlyHint"], rw)
             self.assertTrue(by_name[rw]["annotations"]["destructiveHint"], rw)
-        self.assertFalse(by_name["hub_send_message"]["annotations"]["readOnlyHint"])
+        self.assertFalse(by_name["hub_restore_file"]["annotations"]["readOnlyHint"])
+        self.assertNotIn("hub_send_message", by_name)
+        self.assertNotIn("hub_mkdir", by_name)
 
     def test_401_includes_www_authenticate_and_discovery(self):
         code, headers, _ = _http(f"{self.base}/mcp", method="POST", data=b"{}")

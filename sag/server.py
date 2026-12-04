@@ -14,7 +14,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional
 
-from . import collab
 from .auth import authenticate_bearer_token, authenticate_static_bearer_token, issue_agent_token
 from . import oauth as oauth_mod
 from .config import config
@@ -29,7 +28,6 @@ from .tools import (
     tool_issue_agent_token,
     tool_list_dir,
     tool_list_trash,
-    tool_mkdir,
     tool_patch_file,
     tool_query_audit_logs,
     tool_read_file,
@@ -53,34 +51,16 @@ def get_tools_for_agent(agent_id: str, role: str) -> list:
     return [t for t in MCP_TOOLS_SPEC if t["name"] not in ADMIN_ONLY_TOOL_NAMES]
 
 
-_SPOOF_KEYS = ("from", "from_agent", "sender", "created_by", "agent_id")
-_SENDER_TOOLS = {"hub_send_message", "hub_reply", "hub_create_task", "hub_update_task", "hub_set_group"}
-
-
 class UnknownToolError(ValueError):
     """The tool does not exist, or exists but is not for this caller (the client cannot tell which)."""
 
 
 class ToolArgumentError(ValueError):
-    """The arguments do not fit the tool: missing, unexpected, or an attempt to set the sender."""
-
-
-def _reject_spoofing(tool_name: str, args: Dict[str, Any]) -> None:
-    bad = [k for k in _SPOOF_KEYS if k in args]
-    if bad:
-        raise ToolArgumentError(
-            f"{tool_name}: '{bad[0]}' is not accepted; the sender is always the agent_id of your token"
-        )
+    """The arguments do not fit the tool: missing or unexpected."""
 
 
 def _audit_event(**args: Any) -> Any:
     return tool_get_audit_event(args.get("id") or args.get("event_id"))
-
-
-def _read_message(agent_id: str, **args: Any) -> Any:
-    message_id = args.pop("message_id", None)
-    alias = args.pop("id", None)
-    return collab.read_message(agent_id, message_id or alias, **args)
 
 
 # tool name -> (function, how it is called)
@@ -91,7 +71,6 @@ _TOOL_TABLE = {
     "hub_shell": (tool_shell, "agent"),
     "hub_read_file": (tool_read_file, "agent"),
     "hub_list_dir": (tool_list_dir, "agent"),
-    "hub_mkdir": (tool_mkdir, "agent"),
     "hub_write_file": (tool_write_file, "agent"),
     "hub_patch_file": (tool_patch_file, "agent"),
     "hub_delete_file": (tool_delete_file, "agent"),
@@ -99,19 +78,9 @@ _TOOL_TABLE = {
     "hub_restore_file": (tool_restore_file, "agent"),
     "hub_get_overview": (tool_get_overview, "plain"),
     "hub_rebuild_overview": (tool_rebuild_overview, "agent_kw"),
-    "hub_get_status": (tool_get_status, "none"),
+    "hub_get_status": (tool_get_status, "plain"),
     "hub_query_audit_logs": (tool_query_audit_logs, "plain"),
     "hub_get_audit_event": (_audit_event, "plain"),
-    "hub_list_agents": (collab.list_agents, "agent"),
-    "hub_set_group": (collab.set_group, "agent"),
-    "hub_send_message": (collab.send_message, "agent"),
-    "hub_reply": (collab.reply, "agent"),
-    "hub_inbox": (collab.inbox, "agent"),
-    "hub_read_message": (_read_message, "agent"),
-    "hub_mark_read": (collab.mark_read, "agent"),
-    "hub_create_task": (collab.create_task, "agent"),
-    "hub_list_tasks": (collab.list_tasks, "agent"),
-    "hub_update_task": (collab.update_task, "agent"),
     "hub_issue_agent_token": (tool_issue_agent_token, "admin"),
     "hub_revoke_agent_token": (tool_revoke_agent_token, "admin"),
 }
@@ -178,8 +147,6 @@ def _dispatch(agent_id: str, role: str, tool_name: str, arguments: Dict[str, Any
 
     # Filter out client-side synthetic kwargs (e.g. Operit internal metadata)
     args = {k: v for k, v in (arguments or {}).items() if not str(k).startswith("__")}
-    if tool_name in _SENDER_TOOLS:
-        _reject_spoofing(tool_name, args)
 
     fn, mode = entry
     if mode == "none":
@@ -323,7 +290,7 @@ async def _handle_jsonrpc(agent_id: str, role: str, rpc_req: Dict[str, Any], rpc
                 },
                 "serverInfo": {
                     "name": "server-agents-gateway",
-                    "version": "2.1.3"
+                    "version": "2.2.0"
                 }
             }
         }
@@ -352,12 +319,7 @@ async def _handle_jsonrpc(agent_id: str, role: str, rpc_req: Dict[str, Any], rpc
             result = await asyncio.to_thread(dispatch_tool, agent_id, role, tool_name, arguments)
             text_val = json.dumps(result, ensure_ascii=False) if not isinstance(result, str) else result
             content = [{"type": "text", "text": text_val}]
-            # 未读提示放在独立的第二个 content 项里：content[0] 的 JSON 结构不变，
-            # 只解析第一项的客户端不受影响，把所有 text 拼给模型的客户端能看到它。
-            if tool_name not in collab.NO_HINT_TOOLS:
-                hint = await asyncio.to_thread(collab.unread_hint, agent_id)
-                if hint:
-                    content.append({"type": "text", "text": hint})
+
             return {
                 "jsonrpc": "2.0",
                 "id": rpc_id,

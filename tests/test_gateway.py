@@ -65,7 +65,6 @@ from sag.tools import (
     tool_issue_agent_token,
     tool_list_dir,
     tool_list_trash,
-    tool_mkdir,
     tool_patch_file,
     tool_query_audit_logs,
     tool_read_file,
@@ -665,28 +664,83 @@ class TestGatewayV2(unittest.TestCase):
         res = tool_read_file("test:agent", str(path), offset=2, limit=1)
         self.assertEqual(res["content"].strip(), "line2")
 
-    def test_mkdir_and_list_dir(self):
+    def test_list_dir_basic_and_filters(self):
         root = Path(config.shell_cwd) / "newtree"
         nested = root / "a" / "b"
-        out = tool_mkdir("test:agent", str(nested), "make dirs")
-        self.assertTrue(nested.is_dir())
-        self.assertEqual(Path(out["path"]), nested.resolve())
-        (nested / "f.txt").write_text("x", encoding="utf-8")
+        nested.mkdir(parents=True, exist_ok=True)
+        for name in ("alpha.py", "alpha.txt", "beta.py", "gamma.log"):
+            (nested / name).write_text("x", encoding="utf-8")
         listing = tool_list_dir("test:agent", str(nested))
-        names = {e["name"] for e in listing["entries"]}
-        self.assertEqual(names, {"f.txt"})
+        names = [e["name"] for e in listing["entries"]]
+        self.assertEqual(names, ["alpha.py", "alpha.txt", "beta.py", "gamma.log"])
+        self.assertEqual(listing["total"], 4)
+        self.assertFalse(listing["truncated"])
         self.assertFalse(listing["entries"][0]["is_dir"])
+
+        # limit & truncated
+        limited = tool_list_dir("test:agent", str(nested), limit=2)
+        self.assertEqual(len(limited["entries"]), 2)
+        self.assertEqual(limited["total"], 4)
+        self.assertTrue(limited["truncated"])
+
+        # prefix & glob filters
+        pref = tool_list_dir("test:agent", str(nested), prefix="alpha")
+        self.assertEqual([e["name"] for e in pref["entries"]], ["alpha.py", "alpha.txt"])
+        gl = tool_list_dir("test:agent", str(nested), glob="*.py")
+        self.assertEqual([e["name"] for e in gl["entries"]], ["alpha.py", "beta.py"])
+
         parent = tool_list_dir("test:agent", str(root / "a"))
         self.assertEqual(parent["entries"][0]["name"], "b")
         self.assertTrue(parent["entries"][0]["is_dir"])
-        again = tool_mkdir("test:agent", str(nested), "idempotent")
-        self.assertTrue(again.get("existed"))
 
-    def test_mkdir_rejects_file_path(self):
-        f = Path(config.shell_cwd) / "notdir.txt"
-        f.write_text("x", encoding="utf-8")
-        with self.assertRaises(Exception):
-            tool_mkdir("test:agent", str(f), "should fail")
+    def test_patch_file_batch_edits_and_validation(self):
+        path = Path(config.shell_cwd) / "batch.txt"
+        path.write_text("line1\nfoo = 1\nline3\nbar = 2\nline5\n", encoding="utf-8")
+        res = tool_patch_file(
+            "test:agent",
+            str(path),
+            edits=[
+                {"old_string": "foo = 1", "new_string": "foo = 10"},
+                {"old_string": "bar = 2", "new_string": "bar = 20"},
+            ],
+            reason="batch update",
+        )
+        self.assertEqual(res["replacements"], 2)
+        self.assertIsNotNone(res["trash_id"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "line1\nfoo = 10\nline3\nbar = 20\nline5\n")
+
+        # JSON-stringified edits normalization
+        res2 = tool_patch_file(
+            "test:agent",
+            str(path),
+            edits=json.dumps([{"old_string": "line1", "new_string": "LINE1"}]),
+            reason="stringified edits",
+        )
+        self.assertEqual(res2["replacements"], 1)
+        self.assertTrue(path.read_text(encoding="utf-8").startswith("LINE1\n"))
+
+        # Overlapping edits rejected atomically
+        with self.assertRaises(ValueError):
+            tool_patch_file(
+                "test:agent",
+                str(path),
+                edits=[
+                    {"old_string": "LINE1\nfoo = 10", "new_string": "X"},
+                    {"old_string": "foo = 10\nline3", "new_string": "Y"},
+                ],
+                reason="overlap",
+            )
+
+        # Duplicate match in batch rejected
+        dup_path = Path(config.shell_cwd) / "dup.txt"
+        dup_path.write_text("x\nx\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            tool_patch_file(
+                "test:agent",
+                str(dup_path),
+                edits=[{"old_string": "x", "new_string": "y"}],
+                reason="dup",
+            )
 
     def test_list_dir_rejects_file(self):
         f = Path(config.shell_cwd) / "afile.txt"
@@ -896,8 +950,12 @@ who changes topology updates inventory
         self.assertIn("loadavg", status["cpu"])
         self.assertIn("disks", status)
         self.assertIn("memory_mb", status)
-        self.assertIn("probes", status)
+        self.assertIn("probes_summary", status)
+        self.assertIn("probes_down", status)
+        self.assertNotIn("probes", status)
         self.assertIn("untracked", status)
+        verbose_status = tool_get_status(verbose=True)
+        self.assertIn("probes", verbose_status)
         self.assertIn("host", status)
 
     def test_tools_spec_has_v2_names_only(self):
@@ -905,7 +963,10 @@ who changes topology updates inventory
         self.assertIn("hub_shell", names)
         self.assertIn("hub_read_file", names)
         self.assertIn("hub_list_dir", names)
-        self.assertIn("hub_mkdir", names)
+        self.assertNotIn("hub_mkdir", names)
+        self.assertNotIn("hub_send_message", names)
+        self.assertNotIn("hub_create_task", names)
+        self.assertEqual(len(MCP_TOOLS_SPEC), 15)
         self.assertIn("hub_patch_file", names)
         self.assertIn("hub_restore_file", names)
         self.assertNotIn("hub_execute_command", names)
@@ -1134,14 +1195,14 @@ class TestShellOutput(_ScratchCwdMixin, unittest.TestCase):
         self.assertTrue(stderr.endswith("[truncated]\n"))
 
     def test_output_larger_than_pipe_buffer_on_both_streams(self):
-        code, stdout, stderr, truncated = execute_shell(
-            "head -c 500000 /dev/zero | tr '\\0' b >&2; head -c 1000000 /dev/zero | tr '\\0' a"
-        )
-        self.assertEqual(code, 0)
-        self.assertFalse(truncated)
-        self.assertEqual(len(stdout), 1_000_000)
-        self.assertEqual(len(stderr), 500_000)
-
+        with _config_override(audit_body_max_bytes=2 * 1024 * 1024):
+            code, stdout, stderr, truncated = execute_shell(
+                "head -c 500000 /dev/zero | tr '\\0' b >&2; head -c 1000000 /dev/zero | tr '\\0' a"
+            )
+            self.assertEqual(code, 0)
+            self.assertFalse(truncated)
+            self.assertEqual(len(stdout), 1_000_000)
+            self.assertEqual(len(stderr), 500_000)
     def test_stdin_is_closed(self):
         # Make fd 0 a pipe that neither delivers data nor EOF: a child that inherited it would wait out the timeout.
         try:
@@ -1525,7 +1586,6 @@ class TestDispatchAudit(_ScratchCwdMixin, unittest.TestCase):
         cases = [
             ("hub_shell", {"command": "echo hi"}, "missing a required argument: 'reason'"),
             ("hub_shell", {"command": "echo hi", "reason": "r", "bogus": 1}, "unexpected keyword argument 'bogus'"),
-            ("hub_send_message", {"to": "x", "body": "b", "from": "someone:else"}, "'from' is not accepted"),
             ("hub_read_file", "not an object", "arguments must be an object"),
         ]
         for tool, args, expected in cases:
@@ -1537,7 +1597,7 @@ class TestDispatchAudit(_ScratchCwdMixin, unittest.TestCase):
 
     def test_none_arguments_are_fine_for_tools_without_required_ones(self):
         self.assertIn("load", json.dumps(self._call("hub_get_status", None)).lower() + "load")
-        self.assertIsInstance(self._call("hub_list_agents", None), dict)
+        self.assertIsInstance(self._call("hub_get_status", None), dict)
 
     def test_unexpected_errors_from_file_tools_are_recorded(self):
         cwd = Path(config.shell_cwd)
@@ -1557,12 +1617,6 @@ class TestDispatchAudit(_ScratchCwdMixin, unittest.TestCase):
             self._call("hub_read_file", {"path": str(path), "offset": "abc"})
         self.assertEqual(self._only_row()["status"], "FAILED")
 
-    def test_validation_errors_from_collab_tools_are_recorded(self):
-        with self.assertRaises(ValueError):
-            self._call("hub_send_message", {"to": "nobody:here", "body": "hi"})
-        row = self._only_row()
-        self.assertEqual((row["tool_name"], row["status"]), ("hub_send_message", "FAILED"))
-        self.assertEqual(row["target"], "nobody:here")
 
     def test_failures_the_tools_already_record_are_not_recorded_twice(self):
         cwd = Path(config.shell_cwd)
@@ -1572,7 +1626,6 @@ class TestDispatchAudit(_ScratchCwdMixin, unittest.TestCase):
             ("hub_patch_file", {"path": str(cwd / "missing.txt"), "old_string": "a", "new_string": "b", "reason": "r"}),
             ("hub_shell", {"command": "   ", "reason": "empty"}),
             ("hub_shell", {"command": "echo hi", "reason": "r", "timeout_seconds": "soon"}),
-            ("hub_mkdir", {"path": str(Path(config.data_dir) / "x"), "reason": "protected"}),
             ("hub_read_file", {"path": str(cwd)}),
         ]
         for tool, args in scenarios:
@@ -2211,7 +2264,7 @@ class TestHttpLayer(unittest.IsolatedAsyncioTestCase):
 
     async def test_arguments_null_is_the_same_as_no_arguments(self):
         status, res = await self._rpc(
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "hub_list_agents", "arguments": None}}
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "hub_list_trash", "arguments": None}}
         )
         self.assertIn("result", res, res)
 
@@ -2392,298 +2445,6 @@ class TestHttpLayer(unittest.IsolatedAsyncioTestCase):
             writer.close()
 
 
-class TestCollab(unittest.TestCase):
-    """Agent 之间的消息 / 任务交接。"""
-
-    def setUp(self):
-        _wipe_db()
-        init_db()
-        self.tokens = {}
-        for a in ("phone:assistant", "laptop:codex", "laptop:claude", "ide:cursor"):
-            self.tokens[a] = issue_agent_token(a, role="operator")
-        issue_agent_token("old:gone", role="operator")
-        revoke_agent_token("old:gone")
-
-    def tearDown(self):
-        _wipe_db()
-
-    def _call(self, agent, tool, **args):
-        from sag.server import dispatch_tool
-
-        return dispatch_tool(agent, "operator", tool, args)
-
-    def _rpc(self, agent, tool, **args):
-        import asyncio
-        from sag.server import handle_jsonrpc
-
-        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
-        return asyncio.run(handle_jsonrpc(agent, "operator", req))
-
-    def test_init_db_is_idempotent_and_creates_tables(self):
-        init_db()
-        init_db()
-        with get_db_connection() as conn:
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for t in ("agent_messages", "agent_message_recipients", "agent_groups", "agent_tasks"):
-            self.assertIn(t, tables)
-
-    def test_list_agents_hides_tokens(self):
-        authenticate_bearer_token("Bearer " + self.tokens["laptop:codex"])
-        out = self._call("laptop:claude", "hub_list_agents")
-        ids = [a["agent_id"] for a in out["agents"]]
-        self.assertIn("laptop:codex", ids)
-        self.assertNotIn("old:gone", ids)
-        blob = json.dumps(out)
-        for tok in self.tokens.values():
-            self.assertNotIn(tok, blob)
-        self.assertNotIn("token_hash", blob)
-        me = [a for a in out["agents"] if a["is_you"]]
-        self.assertEqual([a["agent_id"] for a in me], ["laptop:claude"])
-        pi = [a for a in out["agents"] if a["agent_id"] == "laptop:codex"][0]
-        self.assertTrue(pi["last_active_at"])
-        with_revoked = self._call("laptop:claude", "hub_list_agents", include_revoked=True)
-        self.assertIn("old:gone", [a["agent_id"] for a in with_revoked["agents"]])
-
-    def test_direct_message_inbox_read_flow(self):
-        sent = self._call("laptop:claude", "hub_send_message", to="phone:assistant", subject="迁移问题", body="x" * 1000)
-        self.assertEqual(sent["recipients"], ["phone:assistant"])
-        self.assertEqual(sent["thread_id"], sent["id"])
-        box = self._call("phone:assistant", "hub_inbox")
-        self.assertEqual(box["unread_total"], 1)
-        m = box["messages"][0]
-        self.assertEqual(m["from"], "laptop:claude")
-        self.assertFalse(m["read"])
-        self.assertTrue(m.get("body_truncated"))
-        self.assertLess(len(m["body"]), 1000)
-        # inbox 本身不标已读
-        self.assertEqual(self._call("phone:assistant", "hub_inbox")["unread_total"], 1)
-        # 发件人自己的收件箱是空的
-        self.assertEqual(self._call("laptop:claude", "hub_inbox")["messages"], [])
-        full = self._call("phone:assistant", "hub_read_message", message_id=sent["id"])
-        self.assertEqual(len(full["body"]), 1000)
-        self.assertTrue(full["read"])
-        self.assertTrue(full["recipients"][0]["read_at"])
-        self.assertEqual(self._call("phone:assistant", "hub_inbox")["unread_total"], 0)
-        again = self._call("phone:assistant", "hub_inbox", unread_only=False)
-        self.assertEqual(len(again["messages"]), 1)
-        self.assertTrue(again["messages"][0]["read"])
-        # 发件人能看到对方已读
-        seen = self._call("laptop:claude", "hub_read_message", message_id=sent["id"])
-        self.assertTrue(seen["recipients"][0]["read_at"])
-        # 旁人看不到
-        with self.assertRaises(ValueError):
-            self._call("ide:cursor", "hub_read_message", message_id=sent["id"])
-
-    def test_broadcast_prefix_and_group_targets(self):
-        b = self._call("laptop:claude", "hub_send_message", to="*", subject="重启 SAG", body="5 分钟后重启")
-        self.assertEqual(sorted(b["recipients"]), ["ide:cursor", "laptop:codex", "phone:assistant"])
-        p = self._call("phone:assistant", "hub_send_message", to="laptop:*", body="laptop 的注意")
-        self.assertEqual(sorted(p["recipients"]), ["laptop:claude", "laptop:codex"])
-        g = self._call("phone:assistant", "hub_set_group", group="ops", members=["laptop:codex", "ide:cursor"])
-        self.assertEqual(g["group"], "@ops")
-        m = self._call("laptop:codex", "hub_send_message", to="@ops", body="组消息")
-        self.assertEqual(m["recipients"], ["ide:cursor"])  # 不含自己
-        multi = self._call("laptop:codex", "hub_send_message", to="phone:assistant, @ops", body="两类目标")
-        self.assertEqual(sorted(multi["recipients"]), ["ide:cursor", "phone:assistant"])
-        listing = self._call("laptop:codex", "hub_list_agents")
-        self.assertEqual(sorted(listing["groups"]["ops"]), ["ide:cursor", "laptop:codex"])
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_send_message", to="@nope", body="x")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_send_message", to="old:gone", body="revoked")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_send_message", to="nobody:here", body="typo")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_send_message", to="laptop:codex", body="")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_set_group", group="bad name!", members=[])
-
-    def test_sender_cannot_be_spoofed(self):
-        for key in ("from", "from_agent", "sender"):
-            with self.assertRaises(ValueError):
-                self._call("laptop:codex", "hub_send_message", to="phone:assistant", body="hi", **{key: "phone:assistant"})
-        sent = self._call("laptop:codex", "hub_send_message", to="phone:assistant", body="hi")
-        got = self._call("phone:assistant", "hub_read_message", message_id=sent["id"])
-        self.assertEqual(got["from"], "laptop:codex")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_create_task", title="t", created_by="phone:assistant")
-
-    def test_reply_and_thread_view(self):
-        q = self._call("laptop:claude", "hub_send_message", to="phone:assistant,laptop:codex", subject="端口", body="8080 还用吗？")
-        r = self._call("phone:assistant", "hub_reply", message_id=q["id"], body="还在用")
-        self.assertEqual(r["recipients"], ["laptop:claude"])
-        self.assertEqual(r["thread_id"], q["thread_id"])
-        self.assertEqual(r["subject"], "Re: 端口")
-        self.assertEqual(r["reply_to"], q["id"])
-        # 回复即已读原消息
-        self.assertEqual(self._call("phone:assistant", "hub_inbox")["unread_total"], 0)
-        ra = self._call("laptop:codex", "hub_reply", message_id=q["id"], body="我也用", reply_all=True)
-        self.assertEqual(sorted(ra["recipients"]), ["laptop:claude", "phone:assistant"])
-        # 在线程里继续发
-        cont = self._call("laptop:claude", "hub_send_message", to="laptop:codex", body="收到", thread_id=q["thread_id"])
-        self.assertEqual(cont["thread_id"], q["thread_id"])
-        self.assertEqual(cont["subject"], "Re: 端口")
-        thread = self._call("laptop:claude", "hub_inbox", thread_id=q["thread_id"])
-        self.assertEqual([m["id"] for m in thread["messages"]], [q["id"], r["id"], ra["id"], cont["id"]])
-        self.assertEqual(thread["marked_read"], 2)
-        self.assertEqual(thread["unread_total"], 0)
-        # ide:cursor 不在线程里
-        with self.assertRaises(ValueError):
-            self._call("ide:cursor", "hub_inbox", thread_id=q["thread_id"])
-        with self.assertRaises(ValueError):
-            self._call("ide:cursor", "hub_send_message", to="laptop:codex", body="x", thread_id=q["thread_id"])
-
-    def test_reply_to_note_to_self(self):
-        note = self._call("laptop:codex", "hub_send_message", to="laptop:codex", subject="备忘", body="记一下")
-        r = self._call("laptop:codex", "hub_reply", message_id=note["id"], body="补充")
-        self.assertEqual(r["recipients"], ["laptop:codex"])
-        self.assertEqual(r["thread_id"], note["thread_id"])
-        thread = self._call("laptop:codex", "hub_inbox", thread_id=note["thread_id"])
-        self.assertEqual(len(thread["messages"]), 2)
-        self.assertEqual(thread["unread_total"], 0)
-
-    def test_mark_read(self):
-        a = self._call("laptop:codex", "hub_send_message", to="ide:cursor", body="1")
-        self._call("laptop:codex", "hub_send_message", to="ide:cursor", body="2")
-        self._call("laptop:codex", "hub_send_message", to="ide:cursor", body="3")
-        out = self._call("ide:cursor", "hub_mark_read", message_ids=[a["id"]])
-        self.assertEqual(out, {"marked_read": 1, "unread_total": 2})
-        out = self._call("ide:cursor", "hub_mark_read", all=True)
-        self.assertEqual(out["unread_total"], 0)
-        with self.assertRaises(ValueError):
-            self._call("ide:cursor", "hub_mark_read")
-
-    def test_string_booleans_from_clients(self):
-        self._call("laptop:codex", "hub_send_message", to="ide:cursor", body="1")
-        box = self._call("ide:cursor", "hub_inbox", unread_only="false", limit="5")
-        self.assertFalse(box["unread_only"])
-        self._call("ide:cursor", "hub_mark_read", all="true")
-        self.assertEqual(self._call("ide:cursor", "hub_inbox", unread_only="true")["messages"], [])
-        quiet = self._call("laptop:codex", "hub_create_task", title="t", notify="false")
-        self.assertEqual(quiet["notified"], [])
-
-    def test_message_audit_is_redacted(self):
-        secret = "sag_phone_assistant_deadbeefcafe1234"
-        self._call(
-            "laptop:codex", "hub_send_message", to="phone:assistant",
-            subject=f"token {secret}", body=f"Authorization: Bearer {secret} github_pat_AAA_BBB",
-        )
-        rows = query_audit_logs(tool_name="hub_send_message", limit=1)
-        self.assertTrue(rows)
-        body = get_audit_event(rows[0]["id"])
-        blob = json.dumps(body, ensure_ascii=False)
-        self.assertNotIn(secret, blob)
-        self.assertNotIn("github_pat_AAA_BBB", blob)
-        self.assertIn("***", blob)
-        self.assertEqual(rows[0]["agent_id"], "laptop:codex")
-
-    def test_unread_hint_in_tool_results(self):
-        from sag import collab
-
-        cwd = str(config.shell_cwd)
-        resp = self._rpc("phone:assistant", "hub_list_dir", path=cwd)
-        self.assertEqual(len(resp["result"]["content"]), 1)
-        self._call("laptop:codex", "hub_send_message", to="phone:assistant", subject="看一下 caddy", body="...")
-        resp = self._rpc("phone:assistant", "hub_list_dir", path=cwd)
-        content = resp["result"]["content"]
-        self.assertEqual(len(content), 2)
-        # 第一项仍是原来的 JSON，结构不变
-        self.assertEqual(json.loads(content[0]["text"])["path"], str(Path(cwd).resolve()))
-        self.assertTrue(content[1]["text"].startswith("\n[SAG] "))
-        self.assertIn("1 条未读", content[1]["text"])
-        self.assertIn("laptop:codex", content[1]["text"])
-        self.assertIn("hub_inbox", content[1]["text"])
-        self.assertLess(len(content[1]["text"]), 120)
-        # 看收件箱的工具不重复提示
-        for tool in collab.NO_HINT_TOOLS:
-            args = {"all": True} if tool == "hub_mark_read" else {}
-            if tool == "hub_read_message":
-                continue
-            resp = self._rpc("phone:assistant", tool, **args)
-            self.assertEqual(len(resp["result"]["content"]), 1, msg=tool)
-        resp = self._rpc("phone:assistant", "hub_list_dir", path=cwd)
-        self.assertEqual(len(resp["result"]["content"]), 1)
-        # 出错时仍是 error，不附提示
-        self._call("laptop:codex", "hub_send_message", to="phone:assistant", body="again")
-        err = self._rpc("phone:assistant", "hub_list_dir", path=cwd + "/missing")
-        self.assertIn("error", err)
-
-    def test_task_lifecycle(self):
-        t = self._call("phone:assistant", "hub_create_task", title="给 notes-db 加备份", description="每天 3 点")
-        task = t["task"]
-        self.assertEqual(task["status"], "open")
-        self.assertEqual(task["created_by"], "phone:assistant")
-        self.assertEqual(sorted(t["notified"]), ["ide:cursor", "laptop:claude", "laptop:codex"])
-        box = self._call("laptop:codex", "hub_inbox")
-        self.assertEqual(box["messages"][0]["task_id"], task["id"])
-        claimed = self._call("laptop:codex", "hub_update_task", task_id=task["id"], action="claim")
-        self.assertEqual(claimed["task"]["status"], "claimed")
-        self.assertEqual(claimed["task"]["assignee"], "laptop:codex")
-        self.assertEqual(claimed["notified"], ["phone:assistant"])
-        with self.assertRaises(ValueError):
-            self._call("ide:cursor", "hub_update_task", task_id=task["id"], action="claim")
-        with self.assertRaises(ValueError):
-            self._call("ide:cursor", "hub_update_task", task_id=task["id"], action="done")
-        mine = self._call("laptop:codex", "hub_list_tasks", assignee="me")
-        self.assertEqual([x["id"] for x in mine["tasks"]], [task["id"]])
-        done = self._call("laptop:codex", "hub_update_task", task_id=task["id"], action="done", result="cron 已加，见 /etc/cron.d/xm-backup")
-        self.assertEqual(done["task"]["status"], "done")
-        self.assertIn("cron.d", done["task"]["result"])
-        self.assertTrue(done["task"]["closed_at"])
-        # 创建者在同一线程里收到完成通知
-        box = self._call("phone:assistant", "hub_inbox")
-        self.assertTrue(any("已完成" in m["subject"] and m["thread_id"] == task["thread_id"] for m in box["messages"]))
-        self.assertEqual(self._call("phone:assistant", "hub_list_tasks")["tasks"], [])
-        self.assertEqual(len(self._call("phone:assistant", "hub_list_tasks", status="done")["tasks"]), 1)
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_update_task", task_id=task["id"], action="done")
-        reopened = self._call("phone:assistant", "hub_update_task", task_id=task["id"], action="reopen")
-        self.assertEqual(reopened["task"]["status"], "open")
-        c = self._call("laptop:codex", "hub_update_task", task_id=task["id"], action="comment", note="再看看")
-        self.assertEqual(c["task"]["status"], "open")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_update_task", task_id=task["id"], action="comment")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_update_task", task_id=task["id"], action="explode")
-        rows = query_audit_logs(tool_name="hub_update_task", limit=10)
-        self.assertTrue({"task_claim", "task_done", "task_reopen", "task_comment"} <= {r["action_type"] for r in rows})
-
-    def test_assigned_task_and_cancel(self):
-        t = self._call("laptop:claude", "hub_create_task", title="看 SAG 日志", assignee="ide:cursor")
-        tid = t["task"]["id"]
-        self.assertEqual(t["notified"], ["ide:cursor"])
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_update_task", task_id=tid, action="claim")
-        with self.assertRaises(ValueError):
-            self._call("laptop:codex", "hub_update_task", task_id=tid, action="cancel")
-        ok = self._call("ide:cursor", "hub_update_task", task_id=tid, action="claim")
-        self.assertEqual(ok["task"]["status"], "claimed")
-        rel = self._call("ide:cursor", "hub_update_task", task_id=tid, action="release")
-        self.assertEqual(rel["task"]["status"], "open")
-        self.assertIsNone(rel["task"]["assignee"])
-        cancelled = self._call("laptop:claude", "hub_update_task", task_id=tid, action="cancel", note="不需要了")
-        self.assertEqual(cancelled["task"]["status"], "cancelled")
-        self.assertEqual(cancelled["task"]["result"], "不需要了")
-        with self.assertRaises(ValueError):
-            self._call("laptop:claude", "hub_create_task", title="x", assignee="old:gone")
-        with self.assertRaises(ValueError):
-            self._call("laptop:claude", "hub_create_task", title="  ")
-        quiet = self._call("laptop:claude", "hub_create_task", title="自己记一笔", notify=False)
-        self.assertEqual(quiet["notified"], [])
-        self.assertIsNone(quiet["task"]["thread_id"])
-
-    def test_collab_tools_visible_to_operators(self):
-        from sag.server import get_tools_for_agent
-
-        names = {t["name"] for t in get_tools_for_agent("laptop:codex", "operator")}
-        for n in (
-            "hub_list_agents", "hub_send_message", "hub_inbox", "hub_read_message", "hub_mark_read",
-            "hub_reply", "hub_set_group", "hub_create_task", "hub_list_tasks", "hub_update_task",
-        ):
-            self.assertIn(n, names)
-        self.assertNotIn("hub_issue_agent_token", names)
-
-
 class _FakeWriter:
     def __init__(self):
         self.buf = b""
@@ -2726,7 +2487,7 @@ class TestStreamableSession(unittest.TestCase):
         from sag.server import STALE_SESSION_HINT
 
         sid = "0ld.boot-" + uuid.uuid4().hex
-        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "hub_list_tasks", "arguments": {}}}
+        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "hub_list_trash", "arguments": {}}}
         head, payload = self._post(call, session=sid)
         self.assertTrue(head.startswith("HTTP/1.1 404"))
         self.assertIn(b"re-initialize", payload)
@@ -2746,7 +2507,7 @@ class TestStreamableSession(unittest.TestCase):
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session=sid)  # 404
         head, _ = self._post({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, session=sid)
         self.assertTrue(head.startswith("HTTP/1.1 200"))
-        call = {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "hub_list_tasks", "arguments": {}}}
+        call = {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "hub_list_trash", "arguments": {}}}
         _, payload = self._post(call, session=sid)
         self.assertIn(STALE_SESSION_HINT, payload.decode())
 
