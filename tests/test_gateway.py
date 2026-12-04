@@ -2483,15 +2483,11 @@ class TestStreamableSession(unittest.TestCase):
         self.assertTrue(head.startswith("HTTP/1.1 200"))
         self.assertNotIn("Mcp-Session-Id", head)
 
-    def test_stale_session_404_once_then_allowed_with_one_hint(self):
+    def test_stale_session_allowed_immediately_with_one_hint(self):
         from sag.server import STALE_SESSION_HINT
 
         sid = "0ld.boot-" + uuid.uuid4().hex
         call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "hub_list_trash", "arguments": {}}}
-        head, payload = self._post(call, session=sid)
-        self.assertTrue(head.startswith("HTTP/1.1 404"))
-        self.assertIn(b"re-initialize", payload)
-        # 不重新 initialize 的客户端：第二次放行并提示一次，之后不再提示
         head, payload = self._post(call, session=sid)
         self.assertTrue(head.startswith("HTTP/1.1 200"))
         texts = [c["text"] for c in json.loads(payload)["result"]["content"]]
@@ -2504,7 +2500,8 @@ class TestStreamableSession(unittest.TestCase):
         from sag.server import STALE_SESSION_HINT
 
         sid = "0ld.boot-" + uuid.uuid4().hex
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session=sid)  # 404
+        head, _ = self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session=sid)
+        self.assertTrue(head.startswith("HTTP/1.1 202"))
         head, _ = self._post({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, session=sid)
         self.assertTrue(head.startswith("HTTP/1.1 200"))
         call = {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "hub_list_trash", "arguments": {}}}

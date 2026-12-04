@@ -228,14 +228,14 @@ STALE_SESSION_HINT = (
 
 
 def _stale_session_action(session_id: str) -> str:
-    """'ok' | 'reject' (first time: 404) | 'hint' (second time: allow + hint) | 'allow'."""
+    """'ok' | 'hint' (first time: allow + one-time hint) | 'allow'."""
     if not _session_is_stale(session_id):
         return "ok"
     if session_id not in _STALE_SEEN:
         if len(_STALE_SEEN) >= _STALE_SEEN_MAX:
             _STALE_SEEN.clear()
-        _STALE_SEEN[session_id] = False
-        return "reject"
+        _STALE_SEEN[session_id] = True
+        return "hint"
     if not _STALE_SEEN[session_id]:
         _STALE_SEEN[session_id] = True
         return "hint"
