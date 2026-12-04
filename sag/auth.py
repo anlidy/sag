@@ -1,6 +1,6 @@
 """
 Authentication module for server-agents-gateway.
-Implements Zero-Trust Per-Agent Bearer Token lookup and issuance.
+Implements Zero-Trust Per-Agent Bearer Token lookup/issuance and OAuth 2.1 access token fallback.
 """
 
 import hashlib
@@ -29,14 +29,16 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
 
 
-def authenticate_bearer_token(bearer_token: str) -> Optional[Tuple[str, str]]:
+def authenticate_static_bearer_token(bearer_token: str) -> Optional[Tuple[str, str]]:
     """
-    Validates a Bearer Token against the database.
+    Validates a static per-agent Bearer Token against agent_credentials only.
     Returns (agent_id, role) if valid and ACTIVE, else None.
     """
     if not bearer_token:
         return None
     token_clean = bearer_token.replace("Bearer ", "").strip()
+    if not token_clean:
+        return None
     token_h = hash_token(token_clean)
 
     with get_db_connection() as conn:
@@ -49,12 +51,9 @@ def authenticate_bearer_token(bearer_token: str) -> Optional[Tuple[str, str]]:
             (token_h,),
         )
         row = cursor.fetchone()
-        if not row:
-            return None
-        if row["status"] != "ACTIVE":
+        if not row or row["status"] != "ACTIVE":
             return None
 
-        # Update last_used_at
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         conn.execute(
             "UPDATE agent_credentials SET last_used_at = ? WHERE token_hash = ?;",
@@ -64,10 +63,27 @@ def authenticate_bearer_token(bearer_token: str) -> Optional[Tuple[str, str]]:
         return (row["agent_id"], row["role"])
 
 
+def authenticate_bearer_token(bearer_token: str) -> Optional[Tuple[str, str]]:
+    """
+    Validates a Bearer Token against static agent_credentials first, then OAuth 2.1 access tokens.
+    Returns (agent_id, role) if valid and ACTIVE, else None.
+    """
+    if not bearer_token:
+        return None
+    static_res = authenticate_static_bearer_token(bearer_token)
+    if static_res is not None:
+        return static_res
+    token_clean = bearer_token.replace("Bearer ", "").strip()
+    if not token_clean:
+        return None
+    from .oauth import authenticate_oauth_token
+    return authenticate_oauth_token(token_clean)
+
+
 def issue_agent_token(agent_id: str, role: str = "admin") -> str:
     """
     Generates a secure random 32-byte hex token for a specific Agent and persists it.
-    Prefix: ag_<agent_suffix>_<token>
+    Prefix: sag_<agent_suffix>_<token>
     """
     validate_agent_id(agent_id)
     raw_token = f"sag_{agent_id.replace(':', '_')}_{secrets.token_hex(24)}"
@@ -92,10 +108,13 @@ def issue_agent_token(agent_id: str, role: str = "admin") -> str:
 
 
 def revoke_agent_token(agent_id: str) -> bool:
+    from .oauth import revoke_agent_oauth_tokens
     with get_db_connection() as conn:
         cursor = conn.execute(
             "UPDATE agent_credentials SET status = 'REVOKED' WHERE agent_id = ?;",
             (agent_id,),
         )
         conn.commit()
-        return cursor.rowcount > 0
+        revoked = cursor.rowcount > 0
+    revoke_agent_oauth_tokens(agent_id)
+    return revoked

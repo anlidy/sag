@@ -84,6 +84,12 @@ class Config:
     # backup-db keeps this many gateway.db.bak-* files (newest first)
     db_backup_keep: int = int(os.getenv("GATEWAY_DB_BACKUP_KEEP", "1"))
     reconcile_interval_seconds: int = int(os.getenv("RECONCILE_INTERVAL_SECONDS", "60"))
+    # OAuth 2.1 (enabled when GATEWAY_PUBLIC_BASE_URL is set, e.g. https://gateway.example.com)
+    public_base_url: str = os.getenv("GATEWAY_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    oauth_access_ttl_seconds: int = int(os.getenv("GATEWAY_OAUTH_ACCESS_TTL_SECONDS", "3600"))
+    oauth_refresh_ttl_seconds: int = int(os.getenv("GATEWAY_OAUTH_REFRESH_TTL_SECONDS", str(30 * 86400)))
+    oauth_refresh_grace_seconds: int = int(os.getenv("GATEWAY_OAUTH_REFRESH_GRACE_SECONDS", "300"))
+    oauth_auth_code_ttl_seconds: int = int(os.getenv("GATEWAY_OAUTH_AUTH_CODE_TTL_SECONDS", "300"))
     # Kept so existing .env files still load; unused in v2.
     ai_provider_enabled: bool = os.getenv("AI_PROVIDER_ENABLED", "true").lower() in ("true", "1", "yes")
     ai_provider_base_url: str = os.getenv("AI_PROVIDER_BASE_URL", "http://127.0.0.1:8080/v1")

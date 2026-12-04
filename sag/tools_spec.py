@@ -406,3 +406,50 @@ MCP_TOOLS_SPEC = [
 ]
 
 ADMIN_ONLY_TOOL_NAMES = {"hub_issue_agent_token", "hub_revoke_agent_token"}
+
+
+_READ_ONLY_TOOLS = {
+    "hub_read_file",
+    "hub_list_dir",
+    "hub_list_trash",
+    "hub_get_overview",
+    "hub_query_audit_logs",
+    "hub_get_audit_event",
+    "hub_get_status",
+    "hub_list_agents",
+    "hub_inbox",
+    "hub_read_message",
+    "hub_list_tasks",
+}
+
+_DESTRUCTIVE_TOOLS = {
+    "hub_shell",
+    "hub_write_file",
+    "hub_patch_file",
+    "hub_delete_file",
+    "hub_revoke_agent_token",
+}
+
+for _tool in MCP_TOOLS_SPEC:
+    _name = _tool["name"]
+    if _name in _READ_ONLY_TOOLS:
+        _tool["annotations"] = {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    elif _name in _DESTRUCTIVE_TOOLS:
+        _tool["annotations"] = {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": _name == "hub_shell",
+        }
+    else:
+        _tool["annotations"] = {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }

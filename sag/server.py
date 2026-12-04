@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional
 
 from . import collab
-from .auth import authenticate_bearer_token, issue_agent_token
+from .auth import authenticate_bearer_token, authenticate_static_bearer_token, issue_agent_token
+from . import oauth as oauth_mod
 from .config import config
 from .db import append_audit, init_db
 from .overview import ensure_document
@@ -518,6 +519,157 @@ async def _read_body(
     return None
 
 
+
+def _write_html(writer: asyncio.StreamWriter, status: str, html_text: str) -> None:
+    body = html_text.encode("utf-8")
+    head = (
+        f"HTTP/1.1 {status}\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("utf-8")
+    writer.write(head + body)
+
+
+def _status_phrase(code: int) -> str:
+    return {
+        200: "200 OK",
+        201: "201 Created",
+        204: "204 No Content",
+        302: "302 Found",
+        400: "400 Bad Request",
+        401: "401 Unauthorized",
+        405: "405 Method Not Allowed",
+    }.get(code, f"{code} OK")
+
+
+def _parse_oauth_form(headers: Dict[str, str], body_data: bytes) -> Dict[str, str]:
+    ctype = headers.get("content-type", "").lower()
+    text = body_data.decode("utf-8", errors="replace")
+    if "application/json" in ctype:
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return {str(k): "" if v is None else str(v) for k, v in obj.items()}
+        except Exception:
+            return {}
+    pairs = urllib.parse.parse_qsl(text, keep_blank_values=True)
+    return {k: v for k, v in pairs}
+
+
+async def _try_handle_oauth(
+    method: str,
+    path: str,
+    query: Dict[str, list],
+    headers: Dict[str, str],
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+) -> bool:
+    base_url = config.public_base_url
+    if not base_url:
+        return False
+
+    cors_headers = (
+        b"Access-Control-Allow-Origin: *\r\n"
+        b"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        b"Access-Control-Allow-Headers: Authorization, Content-Type, Mcp-Session-Id\r\n"
+    )
+
+    if method == "OPTIONS" and (
+        path.startswith("/.well-known/oauth-") or path.startswith("/oauth/") or path == "/mcp"
+    ):
+        _write_simple(writer, "204 No Content", b"", cors_headers)
+        return True
+
+    if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
+        if method != "GET":
+            _write_simple(writer, "405 Method Not Allowed", extra_headers=b"Allow: GET\r\n")
+            return True
+        body = json.dumps(oauth_mod.protected_resource_metadata(base_url)).encode("utf-8")
+        _write_simple(writer, "200 OK", body, cors_headers + b"Cache-Control: no-store\r\n")
+        return True
+
+    if path == "/.well-known/oauth-authorization-server":
+        if method != "GET":
+            _write_simple(writer, "405 Method Not Allowed", extra_headers=b"Allow: GET\r\n")
+            return True
+        body = json.dumps(oauth_mod.authorization_server_metadata(base_url)).encode("utf-8")
+        _write_simple(writer, "200 OK", body, cors_headers + b"Cache-Control: no-store\r\n")
+        return True
+
+    if path == "/oauth/register":
+        if method != "POST":
+            _write_simple(writer, "405 Method Not Allowed", extra_headers=b"Allow: POST\r\n")
+            return True
+        body_data = await _read_body(reader, writer, headers, default=b"{}")
+        if body_data is None:
+            return True
+        try:
+            payload = json.loads(body_data.decode("utf-8"))
+        except Exception:
+            _write_simple(writer, "400 Bad Request", json.dumps({"error": "invalid_client_metadata"}).encode("utf-8"))
+            return True
+        code, resp = await asyncio.to_thread(oauth_mod.register_client, payload)
+        _write_simple(writer, _status_phrase(code), json.dumps(resp).encode("utf-8"), cors_headers + b"Cache-Control: no-store\r\n")
+        return True
+
+    if path == "/oauth/authorize":
+        if method == "GET":
+            flat_q = {k: v[0] for k, v in query.items() if v}
+            code, html_page = await asyncio.to_thread(oauth_mod.render_authorize_page, flat_q)
+            _write_html(writer, _status_phrase(code), html_page)
+            return True
+        if method == "POST":
+            body_data = await _read_body(reader, writer, headers, default=b"")
+            if body_data is None:
+                return True
+            form = _parse_oauth_form(headers, body_data)
+            code, loc, html_page = await asyncio.to_thread(
+                oauth_mod.handle_authorize_submit, form, authenticate_static_bearer_token
+            )
+            if code == 302 and loc:
+                _write_simple(
+                    writer,
+                    "302 Found",
+                    b"",
+                    f"Location: {loc}\r\nCache-Control: no-store\r\n".encode("utf-8"),
+                )
+            else:
+                _write_html(writer, _status_phrase(code), html_page or "Bad Request")
+            return True
+        _write_simple(writer, "405 Method Not Allowed", extra_headers=b"Allow: GET, POST\r\n")
+        return True
+
+    if path == "/oauth/token":
+        if method != "POST":
+            _write_simple(writer, "405 Method Not Allowed", extra_headers=b"Allow: POST\r\n")
+            return True
+        body_data = await _read_body(reader, writer, headers, default=b"")
+        if body_data is None:
+            return True
+        form = _parse_oauth_form(headers, body_data)
+        code, resp = await asyncio.to_thread(oauth_mod.handle_token_request, headers, form)
+        _write_simple(writer, _status_phrase(code), json.dumps(resp).encode("utf-8"), cors_headers + b"Cache-Control: no-store\r\nPragma: no-cache\r\n")
+        return True
+
+    if path == "/oauth/revoke":
+        if method != "POST":
+            _write_simple(writer, "405 Method Not Allowed", extra_headers=b"Allow: POST\r\n")
+            return True
+        body_data = await _read_body(reader, writer, headers, default=b"")
+        if body_data is None:
+            return True
+        form = _parse_oauth_form(headers, body_data)
+        code, resp = await asyncio.to_thread(oauth_mod.handle_revoke_request, form)
+        _write_simple(writer, _status_phrase(code), json.dumps(resp).encode("utf-8"), cors_headers + b"Cache-Control: no-store\r\n")
+        return True
+
+    return False
+
+
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     try:
         try:
@@ -547,6 +699,12 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             writer.close()
             return
 
+        # OAuth 2.1 public endpoints (active when GATEWAY_PUBLIC_BASE_URL is configured)
+        if await _try_handle_oauth(method, path, query, headers, reader, writer):
+            await writer.drain()
+            writer.close()
+            return
+
         # Authenticate Bearer Token
         auth_header = headers.get("authorization", "")
         # Allow token in query parameter for SSE initial connection if header unavailable
@@ -556,7 +714,8 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         auth_res = await asyncio.to_thread(authenticate_bearer_token, auth_header)
         if not auth_res:
             body = b'{"error": "Unauthorized: Invalid or missing Bearer token"}'
-            writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            extra_401 = oauth_mod.www_authenticate_header(config.public_base_url) if config.public_base_url else b""
+            _write_simple(writer, "401 Unauthorized", body, extra_401)
             await writer.drain()
             writer.close()
             return

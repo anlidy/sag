@@ -150,6 +150,46 @@ def init_db() -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_task_status ON agent_tasks(status, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_task_assignee ON agent_tasks(assignee, status);
+
+        -- OAuth 2.1 (RFC 7591 / 7636 / 8414 / 9728): only SHA-256 hashes are stored
+        CREATE TABLE IF NOT EXISTS oauth_clients (
+            client_id TEXT PRIMARY KEY,
+            client_name TEXT NOT NULL DEFAULT '',
+            redirect_uris_json TEXT NOT NULL,
+            token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+            client_secret_hash TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+            code_hash TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+            agent_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            redirect_uri TEXT NOT NULL,
+            code_challenge TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT '',
+            expires_at REAL NOT NULL,
+            used_at REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_oauth_codes_exp ON oauth_auth_codes(expires_at);
+
+        CREATE TABLE IF NOT EXISTS oauth_tokens (
+            token_hash TEXT PRIMARY KEY,
+            token_type TEXT NOT NULL,
+            client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+            agent_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT '',
+            expires_at REAL NOT NULL,
+            created_at REAL NOT NULL,
+            revoked_at REAL,
+            rotated_at REAL,
+            grace_response_json TEXT,
+            grace_expires_at REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_oauth_tokens_agent ON oauth_tokens(agent_id, token_type);
+        CREATE INDEX IF NOT EXISTS idx_oauth_tokens_exp ON oauth_tokens(expires_at);
         """
         )
         conn.commit()
